@@ -14,7 +14,7 @@
 
   /* ───── Opciones de envío y pago (vienen de data/config.json) ───── */
   const optionHTML = (name, o, checked) => `<label class="option"><input type="radio" name="${name}" value="${esc(o.id)}" ${checked ? 'checked' : ''} required>
-    <span class="option-box"><span class="option-radio"></span><span><span class="option-title">${esc(o.label)}</span><span class="option-desc">${esc(o.description || '')}</span></span><span class="option-tag">${esc(o.costLabel || o.eta || '')}</span></span></label>`;
+    <span class="option-box"><span class="option-radio"></span><span><span class="option-title">${esc(o.label)}${o.recommended ? `<em class="option-rec">${esc(o.badge || 'Recomendada')}</em>` : ''}</span><span class="option-desc">${esc(o.description || '')}</span></span><span class="option-tag">${esc(o.costLabel || o.eta || '')}</span></span></label>`;
   $('[data-shipping-options]').innerHTML = (CONFIG.shipping || []).map((o, i) => optionHTML('envio', o, i === 0)).join('');
   $('[data-payment-options]').innerHTML = (CONFIG.payments || []).map((o, i) => optionHTML('pago', o, i === 0)).join('');
   const depSel = $('[data-departamentos]');
@@ -27,6 +27,27 @@
     $('[data-summary-subtotal]').textContent = fmt(Cart.subtotal());
     return lines;
   }
+  // Cotización del dólar para PayPal: se consulta una vez (función de Netlify) y, si falla, se usa fallbackRate del config.
+  const paypalCfg = (CONFIG.payments || []).find((x) => x.type === 'paypal');
+  const usdRate = { value: paypalCfg ? paypalCfg.fallbackRate || null : null, live: false };
+  if (paypalCfg) {
+    fetch('/.netlify/functions/usd-rate').then((r) => (r.ok ? r.json() : null)).then((j) => {
+      if (j && j.rate > 0) { usdRate.value = j.rate; usdRate.live = true; updateUsdNote(); }
+    }).catch(() => { /* sin conexión o fuera de Netlify: queda la cotización de respaldo */ });
+  }
+  const toUsd = (uyu) => (usdRate.value ? Math.ceil((uyu / usdRate.value) * 100) / 100 : null); // se redondea hacia arriba al centavo
+  const fmtUsd = (n) => `US$\u00a0${n.toFixed(2).replace('.', ',')}`;
+  const fmtRate = (n) => `$\u00a0${Number(n).toFixed(2).replace('.', ',')}`; // la cotización se muestra con centavos
+  // "Envío gratis por Gestión Post (gratis)" sería repetido: si el nombre ya dice gratis, no se agrega entre paréntesis.
+  const shipLine = (label, costText) => (/gratis/i.test(label) && /^gratis$/i.test(costText) ? label : `${label} (${costText})`);
+  function updateUsdNote() {
+    const note = $('[data-usd-note]');
+    if (!note) return;
+    const m = selected(CONFIG.payments || [], val('pago'));
+    const usd = m && m.type === 'paypal' ? toUsd(Cart.subtotal() + (shipCost(selected(CONFIG.shipping || [], val('envio')), Cart.subtotal()) || 0)) : null;
+    note.hidden = !usd;
+    if (usd) note.innerHTML = `<b>Total en dólares para PayPal: ${fmtUsd(usd)}</b> (cotización: 1 US$ = ${fmtRate(usdRate.value)}).`;
+  }
   const selected = (list, id) => list.find((x) => x.id === id) || list[0];
   const val = (name) => (form.elements[name]?.value || '').trim();
   const shipText = (cost, m) => (cost === null ? m.costLabel : cost === 0 ? 'Gratis' : fmt(cost));
@@ -37,17 +58,30 @@
     const cost = shipCost(m, sub);
     $('[data-summary-shipping]').textContent = m ? shipText(cost, m) : '';
     $('[data-summary-total]').textContent = fmt(sub + (cost || 0));
+    updateUsdNote();
   }
-  // Al elegir el departamento, marcamos solo el envío que corresponde (Gestión Post en Montevideo, DAC al interior).
-  function pickShippingFor(dep) {
-    const list = CONFIG.shipping || [];
-    const m = list.find((x) => (x.departamentos || []).includes(dep)) || list.find((x) => !x.departamentos);
-    const input = m && form.querySelector(`input[name="envio"][value="${m.id}"]`);
-    if (input) input.checked = true;
+  // Gestión Post (envío gratis) solo está disponible para compras desde minSubtotal; por debajo se usa DAC.
+  function applyShippingRules() {
+    const sub = Cart.subtotal();
+    const inputs = $$('input[name="envio"]', form);
+    inputs.forEach((input) => {
+      const m = (CONFIG.shipping || []).find((x) => x.id === input.value);
+      const tag = input.closest('label').querySelector('.option-tag');
+      const blocked = !!(m && m.minSubtotal && sub < m.minSubtotal);
+      input.disabled = blocked;
+      input.closest('label').classList.toggle('option-disabled', blocked);
+      if (tag && m) tag.textContent = blocked ? `Te faltan ${fmt(m.minSubtotal - sub)}` : (m.costLabel || m.eta || '');
+    });
+    // Elegimos el mejor envío disponible: el gratis si la compra llega al mínimo; si no, el primero habilitado.
+    const free = inputs.find((i) => !i.disabled && (CONFIG.shipping || []).some((x) => x.id === i.value && x.minSubtotal));
+    const current = inputs.find((i) => i.checked && !i.disabled);
+    if (!current) { const pick = free || inputs.find((i) => !i.disabled); if (pick) pick.checked = true; }
+    else if (free && !form.dataset.shipTouched) free.checked = true;
+    updateShippingLabel();
   }
   form.addEventListener('change', (e) => {
-    if (e.target.name === 'departamento') pickShippingFor(e.target.value);
-    if (e.target.name === 'envio' || e.target.name === 'departamento') updateShippingLabel();
+    if (e.target.name === 'envio') { form.dataset.shipTouched = '1'; updateShippingLabel(); }
+    if (e.target.name === 'pago' || e.target.name === 'envio') updateUsdNote();
   });
 
   function showState() {
@@ -58,7 +92,7 @@
     const head0 = $('[data-checkout-head]'); if (head0) head0.hidden = false;
     wrapEmpty.hidden = lines.length > 0;
     wrapCheckout.hidden = lines.length === 0;
-    if (lines.length) { renderSummary(); updateShippingLabel(); }
+    if (lines.length) { renderSummary(); applyShippingRules(); }
   }
   document.addEventListener('cart:change', () => { if (wrapConf.hidden) showState(); });
 
@@ -72,10 +106,13 @@
     const digits = val('telefono').replace(/\D/g, '');
     if (digits.length < 8 || digits.length > 13) mark('telefono', 'Ingresá un teléfono válido (ej. 098 123 456).');
     if (!val('departamento')) mark('departamento', 'Elegí tu departamento.');
-    if (val('direccion').length < 5) mark('direccion', 'Ingresá tu dirección de entrega.');
+    if (val('calle').length < 2) mark('calle', 'Ingresá la calle.');
+    if (val('direccion').length < 1) mark('direccion', 'Ingresá el número de puerta (y apto., si corresponde).');
+    if (val('esquina').length < 2) mark('esquina', 'Ingresá la esquina.');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(val('email'))) mark('email', 'Ingresá un correo electrónico válido.');
     if (!val('envio')) problems.push('Elegí un método de envío.');
     const ship = selected(CONFIG.shipping || [], val('envio'));
-    if (ship && ship.departamentos && val('departamento') && !ship.departamentos.includes(val('departamento'))) problems.push(`${ship.label} es solo para ${ship.departamentos.join(', ')}. Para el interior elegí DAC.`);
+    if (ship && ship.minSubtotal && Cart.subtotal() < ship.minSubtotal) problems.push(`${ship.label} es para compras de ${fmt(ship.minSubtotal)} o más. Elegí DAC o sumá más perfumes.`);
     if (!val('pago')) problems.push('Elegí un método de pago.');
     if (!Cart.lines().length) problems.push('Tu carrito está vacío.');
     if (problems.length) {
@@ -103,23 +140,24 @@
       id: newOrderId(),
       date: new Date().toISOString(),
       nombre: val('nombre'), apellido: val('apellido'), telefono: val('telefono'),
-      departamento: val('departamento'), localidad: val('localidad'), direccion: val('direccion'), obs: val('observaciones'),
+      departamento: val('departamento'), localidad: val('localidad'), calle: val('calle'), direccion: val('direccion'), esquina: val('esquina'), email: val('email'), obs: val('observaciones'),
       envio: ship, pago: pay,
       items: lines.map((l) => ({ id: l.id, n: l.n, qty: l.qty, p: l.p, line: l.line, i: l.i })),
       subtotal: Cart.subtotal(),
       envioCosto: shipCost(ship, Cart.subtotal()),
     };
     o.total = o.subtotal + (o.envioCosto || 0);
+    if (pay && pay.type === 'paypal') { o.usd = toUsd(o.total); o.usdRate = usdRate.value; }
     return o;
   }
   function message(o) {
     const L = [];
     L.push(`*Pedido ${o.id} — ${CONFIG.site}*`, '');
-    L.push(`*Cliente:* ${o.nombre} ${o.apellido}`, `*Teléfono:* ${o.telefono}`);
-    L.push(`*Departamento:* ${o.departamento}${o.localidad ? ' · ' + o.localidad : ''}`, `*Dirección:* ${o.direccion}`);
+    L.push(`*Cliente:* ${o.nombre} ${o.apellido}`, `*Teléfono:* ${o.telefono}`, `*Correo:* ${o.email}`);
+    L.push(`*Departamento:* ${o.departamento}${o.localidad ? ' · ' + o.localidad : ''}`, `*Dirección:* ${o.calle} ${o.direccion}, esquina ${o.esquina}`);
     if (o.obs) L.push(`*Observaciones:* ${o.obs}`);
     const envio = shipText(o.envioCosto ?? null, o.envio);
-    L.push(`*Envío:* ${o.envio.label} (${envio})`, `*Pago:* ${o.pago.label}`, '', '*Productos:*');
+    L.push(`*Envío:* ${shipLine(o.envio.label, envio)}`, `*Pago:* ${o.pago.label}${o.usd ? ' — ' + fmtUsd(o.usd) : ''}`, '', '*Productos:*');
     o.items.forEach((i) => L.push(`• ${i.qty} × ${i.n} — ${fmt(i.line)}`));
     L.push('', `Productos: ${fmt(o.subtotal)}`, `Envío: ${envio}`, `*Total:* ${fmt(o.total ?? o.subtotal)}`);
     return L.join('\n');
@@ -137,7 +175,13 @@
       form.elements['productos'].value = o.items.map((i) => `${i.qty} x ${i.n} (${fmt(i.line)})`).join(' | ');
       form.elements['subtotal'].value = String(o.total ?? o.subtotal);
       const data = new URLSearchParams(new FormData(form));
-      data.set('envio', o.envio.label); data.set('pago', o.pago.label);
+      // Netlify solo guarda los campos que existen en el HTML: los radios de envío y pago los
+      // agrega el JS, por eso se copian a estos campos ocultos para que lleguen en el mail.
+      data.set('metodo_pago', o.pago.label);
+      data.set('metodo_envio', `${o.envio.label} (${shipText(o.envioCosto ?? null, o.envio)})`);
+      data.set('estado_pago', o.pago.type === 'mercadopago'
+        ? 'Pendiente: el cliente fue a pagar a Mercado Pago. Confirmá en tu cuenta de MP con el número de pedido.'
+        : 'Pendiente de pago: todavía no pagó.');
       await fetch(form.getAttribute('action') || '/', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: data.toString() });
     } catch (_) { /* sin conexión o fuera de Netlify */ }
   }
@@ -149,17 +193,28 @@
     $('[data-conf-items]').innerHTML = o.items.map((i) => `<div class="sitem">${i.i ? `<img src="${esc(i.i)}" alt="" width="56" height="56">` : '<span class="sitem-ph"></span>'}<span><b>${esc(i.n)}</b><small>${i.qty} × ${fmt(i.p)}</small></span><span class="sitem-price">${fmt(i.line)}</span></div>`).join('');
     const total = o.total ?? o.subtotal;
     $('[data-conf-total]').textContent = fmt(total);
-    $('[data-conf-ship]').textContent = `${o.envio.label} (${shipText(o.envioCosto ?? null, o.envio).toLowerCase()}). Entrega estimada: ${o.envio.eta || 'a coordinar'}.`;
+    $('[data-conf-ship]').textContent = `${shipLine(o.envio.label, shipText(o.envioCosto ?? null, o.envio)).replace(/\(([^)]*)\)$/, (m, t) => `(${t.toLowerCase()})`)}. Entrega estimada: ${o.envio.eta || 'a coordinar'}.`;
     const pay = $('[data-conf-pay]');
-    const acc = o.pago.account;
-    pay.innerHTML = o.pago.type === 'transfer' && acc
-      ? `<h3>Cómo pagar</h3><p>Transferí <b>${fmt(total)}</b> a esta cuenta y enviá el comprobante por WhatsApp indicando tu pedido <b>${esc(o.id)}</b>.</p>
-         <dl class="acct"><div><dt>Banco</dt><dd>${esc(acc.bank)}</dd></div><div><dt>Cuenta</dt><dd>${esc(acc.number)}</dd></div><div><dt>Titular</dt><dd>${esc(acc.holder)}</dd></div><div><dt>Monto</dt><dd>${fmt(total)}</dd></div></dl>
+    const accs = o.pago.accounts || [];
+    pay.innerHTML = o.pago.type === 'transfer' && accs.length
+      ? `<h3>Cómo pagar</h3><p>Transferí <b>${fmt(total)}</b> ${accs.length > 1 ? 'a la cuenta que prefieras' : 'a esta cuenta'} y enviá el comprobante por WhatsApp indicando tu pedido <b>${esc(o.id)}</b>.</p>
+         ${accs.map((acc) => `<dl class="acct"><div><dt>Banco</dt><dd>${esc(acc.bank)}</dd></div>${acc.type ? `<div><dt>Tipo</dt><dd>${esc(acc.type)}</dd></div>` : ''}<div><dt>Cuenta</dt><dd>${esc(acc.number)}</dd></div>${acc.currency ? `<div><dt>Moneda</dt><dd>${esc(acc.currency)}</dd></div>` : ''}<div><dt>Titular</dt><dd>${esc(acc.holder)}</dd></div><div><dt>Monto</dt><dd>${fmt(total)}</dd></div></dl>`).join('')}
          <p>Con el comprobante, preparamos y despachamos tu pedido.</p>`
+      : o.pago.type === 'paypal'
+        ? (() => {
+          const usd = o.usd || toUsd(total);
+          const base = (o.pago.link || '').replace(/\/+$/, '');
+          const ok = usd && /^https:\/\/(www\.)?paypal\.me\/[A-Za-z0-9._-]+$/.test(base);
+          return `<h3>Pagá con PayPal</h3><p>PayPal cobra en dólares. Tu pedido de <b>${fmt(total)}</b> son <b>${usd ? fmtUsd(usd) : 'USD (te confirmamos el monto)'}</b>${o.usdRate ? ` (cotización: 1 US$ = ${fmtRate(o.usdRate)})` : ''}.</p>
+            ${ok ? `<p><a class="btn btn-gold btn-lg" href="${esc(base)}/${usd.toFixed(2)}USD" target="_blank" rel="noopener">PAGAR ${fmtUsd(usd)} CON PAYPAL</a></p>` : ''}
+            <p>Cuando pagues, mandanos el comprobante por WhatsApp indicando tu pedido <b>${esc(o.id)}</b> y confirmamos el envío.</p>`;
+        })()
       : o.pago.type === 'mercadopago'
         ? `<h3>Pago con Mercado Pago</h3><p>Si el pago se aprobó, ya lo recibimos. Para coordinar el envío, mandanos el pedido por WhatsApp con el botón de abajo.</p><p>Si cerraste la ventana de pago antes de terminar, escribinos y te ayudamos a completarlo.</p>`
         : `<h3>Pago</h3><p>${esc(o.pago.label)}. Te contactamos por WhatsApp para coordinar el pago.</p>`;
-    $('[data-conf-wa]').href = waUrl(message(o) + `\n\nQuedo atento/a a los datos de pago.`);
+    const comprobante = o.pago.type === 'transfer' || o.pago.type === 'paypal';
+    const waLabel = $('[data-conf-wa-label]'); if (waLabel) waLabel.textContent = comprobante ? 'ENVIAR COMPROBANTE POR WHATSAPP' : 'ENVIAR PEDIDO POR WHATSAPP';
+    $('[data-conf-wa]').href = waUrl(message(o) + (comprobante ? `\n\nTe envío el comprobante de pago.` : `\n\nQuedo atento/a a los datos de pago.`));
     if (location.hash !== '#confirmacion') history.replaceState(null, '', '#confirmacion');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }
@@ -197,17 +252,6 @@
       errBox.textContent = 'No pudimos iniciar el pago online. Probá con otro medio de pago o finalizá por WhatsApp.';
       errBox.hidden = false;
     } finally { busy = false; btn.textContent = old; btn.disabled = false; }
-  });
-
-  $('[data-order-wa]').addEventListener('click', () => {
-    if (!validate()) return;
-    const o = collect();
-    // Se abre WhatsApp de inmediato (dentro del gesto del usuario) para evitar bloqueos del navegador.
-    window.open(waUrl(message(o)), '_blank', 'noopener');
-    registerOrder(o);
-    saveLast(o);
-    Cart.clear();
-    showConfirmation(o);
   });
 
   window.addEventListener('hashchange', showState);
